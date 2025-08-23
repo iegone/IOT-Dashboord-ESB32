@@ -12,6 +12,7 @@
 #define OUT1 2
 #define OUT2 5
 #define IN_BTN 27
+#define MAX_NETWORKS 10
 
 WebServer server(80);
 Preferences prefs;
@@ -19,7 +20,21 @@ Preferences prefs;
 bool stateOut1 = false;
 bool stateOut2 = false;
 
-String ssid_saved, pass_saved;
+// Enhanced WiFi management
+struct WiFiNetwork {
+  String ssid;
+  String password;
+  int rssi;
+  bool saved;
+};
+
+WiFiNetwork savedNetworks[MAX_NETWORKS];
+int savedNetworkCount = 0;
+String currentSSID = "";
+
+// Device settings
+String deviceName = "ESP32-Scooter";
+bool arabicUI = false;
 
 // ---------- MQTT config ----------
 String   mqtt_host   = "";
@@ -36,6 +51,10 @@ PubSubClient mqtt(wifiClient);
 
 String chipIdStr;
 
+// MQTT Connection variables
+unsigned long lastMqttAttempt = 0;
+uint8_t mqttBackoff = 1;
+
 // ---------- Utils ----------
 String getChipId() {
   uint64_t mac = ESP.getEfuseMac();
@@ -44,107 +63,78 @@ String getChipId() {
   return String(buf);
 }
 
-// ---------- WiFi save/load ----------
-void saveWiFi(const String& ssid, const String& pass){
-  prefs.begin("wifi", false);
-  prefs.putString("ssid", ssid);
-  prefs.putString("pass", pass);
-  prefs.end();
+// ---------- Outputs ----------
+void applyOutputs(){
+  digitalWrite(OUT1, stateOut1 ? HIGH : LOW);
+  digitalWrite(OUT2, stateOut2 ? HIGH : LOW);
 }
 
-void loadWiFi(){
-  prefs.begin("wifi", true);
-  ssid_saved = prefs.getString("ssid", "");
-  pass_saved = prefs.getString("pass", "");
-  prefs.end();
-}
+// ---------- MQTT topics ----------
+String topicLWT()   { return mqtt_base + "/" + chipIdStr + "/lwt"; }
+String topicState() { return mqtt_base + "/" + chipIdStr + "/state"; }
+String topicCmd()   { return mqtt_base + "/" + chipIdStr + "/cmd"; }
 
-// ---------- تحسين إعدادات TLS ----------
-
-void setupSecureWiFi() {
-  wifiClient.setCACert(HIVEMQ_CA_PEM);  // استخدام الشهادة الآمنة
-  wifiClient.setHandshakeTimeout(30);
-  wifiClient.setTimeout(30000);
-  Serial.println("✅ Secure WiFi client configured with long-term certificate");
-}
-
-// ---------- اختبار الاتصال ----------
-void testMQTTConnection() {
-  if (!mqtt_enable || mqtt_host.length() == 0) return;
+// ---------- MQTT publish state ----------
+void publishState(const char* reason="update"){
+  if (!mqtt.connected()) return;
+  String payload = "{";
+  payload += "\"out1\":"; payload += (stateOut1?"1":"0"); payload += ",";
+  payload += "\"out2\":"; payload += (stateOut2?"1":"0"); payload += ",";
+  payload += "\"ip\":\""; payload += WiFi.localIP().toString(); payload += "\",";
+  payload += "\"ssid\":\""; payload += currentSSID; payload += "\",";
+  payload += "\"uptime\":"; payload += millis()/1000; payload += ",";
+  payload += "\"heap\":"; payload += ESP.getFreeHeap(); payload += ",";
+  payload += "\"reason\":\""; payload += reason; payload += "\"";
+  payload += "}";
   
-  Serial.println("\n=== MQTT Connection Test ===");
-  Serial.printf("Host: %s\n", mqtt_host.c_str());
-  Serial.printf("Port: %d\n", mqtt_port);
-  Serial.printf("Username: %s\n", mqtt_user.length() ? mqtt_user.c_str() : "(none)");
-  
-  // اختبار TLS
-  Serial.println("Testing TLS connection...");
-  WiFiClientSecure testClient;
-  testClient.setInsecure(); // استخدام نفس الإعدادات
-  testClient.setHandshakeTimeout(15);
-  
-  if (testClient.connect(mqtt_host.c_str(), mqtt_port)) {
-    Serial.println("✅ TLS connection successful");
-    testClient.stop();
-  } else {
-    Serial.println("❌ TLS connection failed");
-    // Get SSL error using proper method for ESP32
-    char errorBuf[100];
-    int error = testClient.lastError(errorBuf, sizeof(errorBuf));
-    Serial.printf("SSL Error code: %d, Details: %s\n", error, errorBuf);
+  bool published = mqtt.publish(topicState().c_str(), payload.c_str(), true);
+  if (published) {
+    Serial.printf("📤 State: %s\n", reason);
   }
 }
 
-void connectSTAIfSaved(){
-  if (ssid_saved.length()){
-    Serial.printf("Connecting to '%s' ...\n", ssid_saved.c_str());
-    WiFi.begin(ssid_saved.c_str(), pass_saved.c_str());
-    unsigned long t0 = millis();
-    while (WiFi.status()!=WL_CONNECTED && millis()-t0<15000){
-      delay(500);
-      Serial.print(".");
-    }
-    Serial.println();
-    
-    if (WiFi.status()==WL_CONNECTED){
-      Serial.print("✅ WiFi Connected, IP: "); 
-      Serial.println(WiFi.localIP());
-      
-      // تزامن الوقت مع محاولات أكثر
-      Serial.println("🕒 Syncing time for TLS...");
-      configTzTime("UTC0", "pool.ntp.org", "time.nist.gov", "time.cloudflare.com");
-      
-      time_t now = 0;
-      int attempts = 0;
-      while (now < 1700000000 && attempts < 40) { 
-        delay(1000); 
-        time(&now); 
-        Serial.print(".");
-        attempts++;
-      }
-      Serial.println();
-      
-      if (now > 1700000000) {
-        Serial.println("✅ Time synced successfully");
-        struct tm timeinfo;
-        localtime_r(&now, &timeinfo);
-        Serial.printf("📅 Current time: %04d-%02d-%02d %02d:%02d:%02d\n", 
-                      timeinfo.tm_year + 1900, timeinfo.tm_mon + 1, timeinfo.tm_mday,
-                      timeinfo.tm_hour, timeinfo.tm_min, timeinfo.tm_sec);
-      } else {
-        Serial.println("⚠️ Time sync failed - MQTT TLS may not work properly");
-      }
+// ---------- MQTT handlers ----------
+void handleCmdJSON(const String& json){
+  // Parse simple JSON commands
+  bool changed = false;
+  
+  if (json.indexOf("\"out1\":1") >= 0 || json.indexOf("\"out1\": 1") >= 0) {
+    stateOut1 = true; changed = true;
+  } else if (json.indexOf("\"out1\":0") >= 0 || json.indexOf("\"out1\": 0") >= 0) {
+    stateOut1 = false; changed = true;
+  }
+  
+  if (json.indexOf("\"out2\":1") >= 0 || json.indexOf("\"out2\": 1") >= 0) {
+    stateOut2 = true; changed = true;
+  } else if (json.indexOf("\"out2\":0") >= 0 || json.indexOf("\"out2\": 0") >= 0) {
+    stateOut2 = false; changed = true;
+  }
+  
+  if (changed) {
+    applyOutputs();
+    publishState("mqtt");
+    Serial.println("🔄 MQTT command executed");
+  }
+}
 
-      // إعداد الـ TLS بعد تزامن الوقت
-      setupSecureWiFi();
-      
-      // اختبار الاتصال
-      delay(2000); // انتظار قليل بعد تزامن الوقت
-      testMQTTConnection();
-      
-    } else {
-      Serial.println("❌ Failed to connect to WiFi (STA mode)");
-    }
+void mqttCallback(char* topic, byte* payload, unsigned int len){
+  String msg;
+  for (unsigned int i = 0; i < len; i++) {
+    msg += (char)payload[i];
+  }
+  msg.trim();
+  
+  Serial.printf("📥 MQTT: %s\n", msg.c_str());
+  
+  if (msg.startsWith("{")) {
+    handleCmdJSON(msg);
+  } else {
+    // Simple key=value commands
+    if (msg == "out1=1" || msg == "out1=on") { stateOut1 = true; applyOutputs(); publishState("cmd"); }
+    else if (msg == "out1=0" || msg == "out1=off") { stateOut1 = false; applyOutputs(); publishState("cmd"); }
+    else if (msg == "out2=1" || msg == "out2=on") { stateOut2 = true; applyOutputs(); publishState("cmd"); }
+    else if (msg == "out2=0" || msg == "out2=off") { stateOut2 = false; applyOutputs(); publishState("cmd"); }
+    else if (msg == "status") { publishState("request"); }
   }
 }
 
@@ -175,800 +165,1024 @@ void saveMQTT(){
   prefs.end();
 }
 
-// ---------- Outputs ----------
-void applyOutputs(){
-  digitalWrite(OUT1, stateOut1 ? HIGH : LOW);
-  digitalWrite(OUT2, stateOut2 ? HIGH : LOW);
-}
-
-// ---------- MQTT topics ----------
-String topicLWT()   { return mqtt_base + "/" + chipIdStr + "/lwt"; }
-String topicState() { return mqtt_base + "/" + chipIdStr + "/state"; }
-String topicCmd()   { return mqtt_base + "/" + chipIdStr + "/cmd"; }
-
-// ---------- MQTT publish state ----------
-void publishState(const char* reason="update"){
-  if (!mqtt.connected()) return;
-  String payload = "{";
-  payload += "\"out1\":"; payload += (stateOut1?"1":"0"); payload += ",";
-  payload += "\"out2\":"; payload += (stateOut2?"1":"0"); payload += ",";
-  payload += "\"ip\":\""; payload += WiFi.localIP().toString(); payload += "\",";
-  payload += "\"ssid\":\""; payload += ssid_saved; payload += "\",";
-  payload += "\"uptime\":"; payload += millis()/1000; payload += ",";
-  payload += "\"reason\":\""; payload += reason; payload += "\"";
-  payload += "}";
-  
-  bool published = mqtt.publish(topicState().c_str(), payload.c_str(), true);
-  Serial.printf("📤 State published: %s (success: %s)\n", 
-                reason, published ? "✅" : "❌");
-}
-
-// ---------- MQTT handle cmd ----------
-void handleCmdKV(const String& cmd){
-  int eq = cmd.indexOf('=');
-  String k = eq>0 ? cmd.substring(0,eq) : cmd;
-  String v = eq>0 ? cmd.substring(eq+1) : "";
-  k.trim(); v.trim();
-
-  bool changed=false;
-  if (k.equalsIgnoreCase("out1")){
-    stateOut1 = (v=="1" || v.equalsIgnoreCase("on") || v.equalsIgnoreCase("true"));
-    changed=true;
-  } else if (k.equalsIgnoreCase("out2")){
-    stateOut2 = (v=="1" || v.equalsIgnoreCase("on") || v.equalsIgnoreCase("true"));
-    changed=true;
-  } else if (k.equalsIgnoreCase("toggle")){
-    if (v=="1" || v.equalsIgnoreCase("out1")) { stateOut1 = !stateOut1; changed=true; }
-    if (v=="2" || v.equalsIgnoreCase("out2")) { stateOut2 = !stateOut2; changed=true; }
-  }
-  if (changed){ 
-    applyOutputs(); 
-    publishState("cmd"); 
-    Serial.printf("🔄 Command executed: %s=%s\n", k.c_str(), v.c_str());
-  }
-}
-
-void handleCmdJSON(const String& json){
-  String s = json; s.toLowerCase();
-  int p1 = s.indexOf("\"out1\"");
-  int p2 = s.indexOf("\"out2\"");
-  bool changed=false;
-  if (p1>=0){
-    int c = s.indexOf(':', p1);
-    if (c>0){ int val = s.substring(c+1).toInt(); stateOut1 = (val!=0); changed=true; }
-  }
-  if (p2>=0){
-    int c = s.indexOf(':', p2);
-    if (c>0){ int val = s.substring(c+1).toInt(); stateOut2 = (val!=0); changed=true; }
-  }
-  if (changed){ 
-    applyOutputs(); 
-    publishState("json"); 
-    Serial.println("🔄 JSON command executed");
-  }
-}
-
-void mqttCallback(char* topic, byte* payload, unsigned int len){
-  String msg; msg.reserve(len+1);
-  for (unsigned int i=0;i<len;i++) msg += (char)payload[i];
-  msg.trim();
-  Serial.printf("📥 MQTT <- [%s] %s\n", topic, msg.c_str());
-
-  if (msg.length() && msg[0]=='{') handleCmdJSON(msg);
-  else handleCmdKV(msg);
-}
-
-// ---------- MQTT connect w/ enhanced error handling ----------
-unsigned long lastMqttAttempt = 0;
-uint8_t backoff = 1;
-
-void mqttConnectIfNeeded(bool force=false){
-  if (!mqtt_enable) return;
-  if (mqtt.connected() && !force) return;
+// ---------- MQTT Connection ----------
+void connectMQTT() {
+  if (!mqtt_enable || mqtt_host.length() == 0) return;
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (mqtt.connected()) return;
   
   unsigned long now = millis();
-  if (!force && (now - lastMqttAttempt < (unsigned long)(backoff*1000))) return;
+  if (now - lastMqttAttempt < (mqttBackoff * 1000)) return;
   lastMqttAttempt = now;
-
-  // التأكد من وجود اتصال واي فاي
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("⚠️ WiFi not connected, skipping MQTT");
-    return;
-  }
-
-  // التأكد من صحة الإعدادات
-  if (mqtt_host.length() == 0) {
-    Serial.println("⚠️ MQTT host not configured");
-    return;
-  }
-
-  // تحسينات إضافية للاتصال
+  
   mqtt.setServer(mqtt_host.c_str(), mqtt_port);
   mqtt.setCallback(mqttCallback);
-  mqtt.setKeepAlive(60);           
-  mqtt.setSocketTimeout(30);       
-  mqtt.setBufferSize(1024);        
-
-  // إعدادات TLS محسنة
-  wifiClient.setInsecure(); // استخدام نفس الإعدادات المؤقتة
-  wifiClient.setHandshakeTimeout(30);      
-  wifiClient.setTimeout(30000);            
+  mqtt.setKeepAlive(60);
+  mqtt.setSocketTimeout(15);
+  mqtt.setBufferSize(512);
   
-  // تحقق من الوقت قبل الاتصال
-  time_t now_time;
-  time(&now_time);
-  if (now_time < 1700000000) {
-    Serial.println("⚠️ Time not synced, retrying time sync...");
-    configTzTime("UTC0", "time.cloudflare.com");
-    delay(3000);
-    time(&now_time);
-    if (now_time < 1700000000) {
-      Serial.println("❌ Time sync failed, cannot establish TLS connection");
-      if (backoff < 60) backoff *= 2;
-      return;
-    }
-  }
-
-  String clientId = "ESP32-" + chipIdStr + "-" + String(random(1000, 9999));
-  Serial.printf("🔄 Attempting MQTT connection...\n");
-  Serial.printf("   Host: %s:%d\n", mqtt_host.c_str(), mqtt_port);
-  Serial.printf("   Client ID: %s\n", clientId.c_str());
-  Serial.printf("   Username: %s\n", mqtt_user.length() ? mqtt_user.c_str() : "(anonymous)");
-
-  bool ok = false;
-  if (mqtt_lwt){
-    if (mqtt_user.length()){
-      ok = mqtt.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str(),
-                        topicLWT().c_str(), 1, true, "offline", mqtt_clean);
-    } else {
-      ok = mqtt.connect(clientId.c_str(), nullptr, nullptr,
-                        topicLWT().c_str(), 1, true, "offline", mqtt_clean);
-    }
+  String clientId = deviceName + "-" + chipIdStr + "-" + String(random(1000, 9999));
+  
+  bool connected = false;
+  if (mqtt_user.length() > 0) {
+    connected = mqtt.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str());
   } else {
-    if (mqtt_user.length()){
-      ok = mqtt.connect(clientId.c_str(), mqtt_user.c_str(), mqtt_pass.c_str());
-    } else {
-      ok = mqtt.connect(clientId.c_str());
-    }
+    connected = mqtt.connect(clientId.c_str());
   }
-
-  if (ok){
-    Serial.println("✅ MQTT connected successfully!");
-    Serial.printf("   📡 Subscribed to: %s\n", topicCmd().c_str());
-    Serial.printf("   📤 Publishing to: %s\n", topicState().c_str());
-    
-    backoff = 1;
-    if (mqtt_lwt) mqtt.publish(topicLWT().c_str(), "online", true);
-    mqtt.subscribe(topicCmd().c_str(), 1);
+  
+  if (connected) {
+    Serial.println("✅ MQTT connected");
+    mqtt.subscribe(topicCmd().c_str());
     publishState("connected");
+    mqttBackoff = 1;
   } else {
-    int state = mqtt.state();
-    Serial.printf("❌ MQTT connection failed, error code: %d", state);
-    
-    // رسائل خطأ مفصلة
-    switch(state) {
-      case -4: Serial.println(" (Connection timeout)"); break;
-      case -3: Serial.println(" (Connection lost)"); break;
-      case -2: Serial.println(" (Connect failed - Network issue)"); break;
-      case -1: Serial.println(" (Disconnected)"); break;
-      case 1:  Serial.println(" (Bad protocol version)"); break;
-      case 2:  Serial.println(" (Bad client ID)"); break;
-      case 3:  Serial.println(" (Server unavailable)"); break;
-      case 4:  Serial.println(" (Bad username/password)"); break;
-      case 5:  Serial.println(" (Not authorized)"); break;
-      default: Serial.printf(" (Unknown error: %d)\n", state); break;
-    }
-    
-    // إرشادات استكشاف الأخطاء
-    if (state == 4) {
-      Serial.println("💡 Check your username and password in HiveMQ console");
-    } else if (state == 5) {
-      Serial.println("💡 Check client permissions in HiveMQ console");
-    } else if (state == -2 || state == -4) {
-      Serial.println("💡 Check network connection and broker address");
-    }
-    
-    if (backoff < 60) backoff *= 2;
+    Serial.printf("❌ MQTT failed: %d\n", mqtt.state());
+    mqttBackoff = min(mqttBackoff * 2, 30);
   }
 }
 
-// ---------- HTML helpers ----------
-String htmlHeader(){
-  return F(
-    "<!doctype html><html><head>"
-    "<meta name='viewport' content='width=device-width,initial-scale=1'/>"
-    "<meta charset='utf-8'/>"
-    "<title>ESP32 Scooter Control</title>"
-    "<style>"
-    ":root{--bg:#0b1020;--card:#121a2e;--accent:#4da3ff;--ok:#27c93f;--warn:#ffbd2e;--text:#e6eefc}"
-    "body{margin:0;background:var(--bg);font-family:system-ui,-apple-system,Segoe UI,Roboto;color:var(--text)}"
-    "header{padding:16px 20px;border-bottom:1px solid #1f2a44;display:flex;align-items:center;gap:10px}"
-    "header h2{margin:0;font-weight:700;letter-spacing:.2px}"
-    ".container{padding:20px;display:grid;gap:16px;grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}"
-    ".card{background:var(--card);border:1px solid #1c2740;border-radius:16px;padding:16px;box-shadow:0 10px 24px rgba(0,0,0,.2)}"
-    ".muted{opacity:.8;font-size:.95rem}"
-    ".row{display:flex;align-items:center;justify-content:space-between;gap:12px;margin:10px 0}"
-    ".badge{padding:4px 8px;border-radius:999px;font-size:.85rem;border:1px solid #253357}"
-    ".ok{color:#caffd2;border-color:#214a2c;background:rgba(39,201,63,.12)}"
-    ".warn{color:#ffe6b3;border-color:#5b4615;background:rgba(255,189,46,.12)}"
-    ".error{color:#ffb3b3;border-color:#5b1515;background:rgba(255,46,46,.12)}"
-    ".copy{cursor:pointer;border:1px dashed #2a3a66;padding:2px 6px;border-radius:6px;font-size:.8rem}"
-    ".toggle{position:relative;width:64px;height:34px;border-radius:999px;background:#2a3964;cursor:pointer;transition:.2s;border:1px solid #24345c}"
-    ".toggle.on{background:linear-gradient(180deg,#2e6af0,#2b8fff)}"
-    ".knob{position:absolute;top:3px;left:3px;width:28px;height:28px;border-radius:999px;background:#e8f0ff;box-shadow:0 2px 6px rgba(0,0,0,.3);transition:.2s}"
-    ".toggle.on .knob{left:33px}"
-    ".labels{display:flex;align-items:center;gap:8px}"
-    "input[type=text],input[type=password],input[type=number]{width:100%;max-width:260px;background:#0f162b;border:1px solid #203058;color:#e6eefc;border-radius:10px;padding:10px}"
-    "button{background:#2e6af0;border:none;color:white;padding:10px 14px;border-radius:10px;cursor:pointer}"
-    "button:active{transform:translateY(1px)}"
-    "a{color:var(--accent)}"
-    "code{background:#0f162b;padding:2px 6px;border-radius:4px;font-size:.9rem}"
-    "</style>"
-    "</head><body>"
-    "<header><svg width='24' height='24' viewBox='0 0 24 24' fill='none' "
-    "xmlns='http://www.w3.org/2000/svg'><path d='M4 17h12a4 4 0 0 0 0-8H8' stroke='#4da3ff' stroke-width='2'/>"
-    "<circle cx='7' cy='17' r='3' stroke='#4da3ff' stroke-width='2'/><circle cx='18' cy='17' r='3' stroke='#4da3ff' stroke-width='2'/></svg>"
-    "<h2>ESP32 Scooter Control</h2></header>"
-    "<div class='container'>"
-  );
-}
-
-String htmlFooter(){ return F("</div></body></html>"); }
-
-// ---------- Pages ----------
-void handleRoot(){
-  String html = htmlHeader();
-
-  // WiFi card
-  html += F("<div class='card'><h3>🌐 Wi-Fi Status</h3>");
-  html += F("<div class='row'><div class='muted'>Mode</div><div class='badge warn'>AP+STA</div></div>");
+// ---------- Enhanced WiFi Management ----------
+void saveNetworks() {
+  prefs.begin("networks", false);
+  prefs.putInt("count", savedNetworkCount);
   
-  if (WiFi.status()==WL_CONNECTED){
-    html += F("<div class='row'><div>Connected to <b>");
-    html += ssid_saved;
-    html += F("</b></div><div class='badge ok'>Online</div></div>");
-
-    html += F("<div class='row'><div>IP Address</div><div><span id='ip' class='copy' onclick='copyIP()' title='Click to copy'>");
-    html += WiFi.localIP().toString();
-    html += F("</span></div></div>");
-    
-    html += F("<div class='row'><div>Signal Strength</div><div>");
-    html += String(WiFi.RSSI());
-    html += F(" dBm</div></div>");
-  } else {
-    html += F("<div class='row'><div>STA Status</div><div class='badge error'>Disconnected</div></div>");
+  for (int i = 0; i < savedNetworkCount; i++) {
+    String ssidKey = "ssid_" + String(i);
+    String passKey = "pass_" + String(i);
+    prefs.putString(ssidKey.c_str(), savedNetworks[i].ssid);
+    prefs.putString(passKey.c_str(), savedNetworks[i].password);
   }
+  prefs.end();
+  Serial.printf("💾 Saved %d networks\n", savedNetworkCount);
+}
 
-  html += F("<div class='row'><div>AP IP</div><div>");
-  html += WiFi.softAPIP().toString();
-  html += F("</div></div>");
+void loadNetworks() {
+  prefs.begin("networks", true);
+  savedNetworkCount = prefs.getInt("count", 0);
+  
+  for (int i = 0; i < savedNetworkCount && i < MAX_NETWORKS; i++) {
+    String ssidKey = "ssid_" + String(i);
+    String passKey = "pass_" + String(i);
+    savedNetworks[i].ssid = prefs.getString(ssidKey.c_str(), "");
+    savedNetworks[i].password = prefs.getString(passKey.c_str(), "");
+    savedNetworks[i].saved = true;
+  }
+  prefs.end();
+  Serial.printf("📱 Loaded %d saved networks\n", savedNetworkCount);
+}
 
-  html += F("<hr style='border-color:#1c2740;margin:16px 0'>");
-  html += F("<div class='muted'>Wi-Fi Setup</div>");
-  html += F("<form action='/wifi' method='get' style='display:flex;flex-direction:column;gap:10px;margin-top:10px'>");
-  html += F("<input name='ssid' type='text' placeholder='Network Name (SSID)' value='");
-  html += ssid_saved;
-  html += F("'/><input name='pass' type='password' placeholder='Password' value=''/>");
-  html += F("<button type='submit'>💾 Save & Connect</button></form>");
-  html += F("<div class='muted' style='margin-top:10px'>Access via: <a href='http://scooter.local'>http://scooter.local</a></div>");
-  html += F("</div>"); // end WiFi card
+bool addNetwork(const String& ssid, const String& password) {
+  // Check if network already exists
+  for (int i = 0; i < savedNetworkCount; i++) {
+    if (savedNetworks[i].ssid == ssid) {
+      savedNetworks[i].password = password; // Update password
+      saveNetworks();
+      return true;
+    }
+  }
+  
+  // Add new network if space available
+  if (savedNetworkCount < MAX_NETWORKS) {
+    savedNetworks[savedNetworkCount].ssid = ssid;
+    savedNetworks[savedNetworkCount].password = password;
+    savedNetworks[savedNetworkCount].saved = true;
+    savedNetworkCount++;
+    saveNetworks();
+    return true;
+  }
+  return false;
+}
 
-  // Outputs card
-  html += F("<div class='card'><h3>🔌 Control Outputs</h3>");
-  html += F("<div class='row'><div class='labels'><strong>OUT1</strong><span class='muted'>(GPIO 2)</span></div>"
-            "<div id='t1' class='toggle'><div class='knob'></div></div></div>");
-  html += F("<div class='row'><div class='labels'><strong>OUT2</strong><span class='muted'>(GPIO 5)</span></div>"
-            "<div id='t2' class='toggle'><div class='knob'></div></div></div>");
-  html += F("<div class='muted'>💡 Toggles update in real-time</div></div>");
+bool removeNetwork(const String& ssid) {
+  for (int i = 0; i < savedNetworkCount; i++) {
+    if (savedNetworks[i].ssid == ssid) {
+      // Shift remaining networks
+      for (int j = i; j < savedNetworkCount - 1; j++) {
+        savedNetworks[j] = savedNetworks[j + 1];
+      }
+      savedNetworkCount--;
+      saveNetworks();
+      return true;
+    }
+  }
+  return false;
+}
 
-  // MQTT card
-  html += F("<div class='card'><h3>📡 MQTT Configuration</h3>");
+void scanAndMergeNetworks() {
+  WiFi.scanDelete();
+  int n = WiFi.scanNetworks();
+  
+  // Reset scan results
+  for (int i = 0; i < MAX_NETWORKS; i++) {
+    if (!savedNetworks[i].saved) {
+      savedNetworks[i].ssid = "";
+      savedNetworks[i].rssi = 0;
+    }
+  }
+  
+  // Add scanned networks
+  for (int i = 0; i < n && i < MAX_NETWORKS; i++) {
+    String ssid = WiFi.SSID(i);
+    int rssi = WiFi.RSSI(i);
+    
+    // Check if already in saved list
+    bool found = false;
+    for (int j = 0; j < savedNetworkCount; j++) {
+      if (savedNetworks[j].ssid == ssid) {
+        savedNetworks[j].rssi = rssi;
+        found = true;
+        break;
+      }
+    }
+    
+    // Add to available networks if not saved
+    if (!found) {
+      // Find empty slot
+      for (int j = savedNetworkCount; j < MAX_NETWORKS; j++) {
+        if (savedNetworks[j].ssid == "") {
+          savedNetworks[j].ssid = ssid;
+          savedNetworks[j].rssi = rssi;
+          savedNetworks[j].saved = false;
+          break;
+        }
+      }
+    }
+  }
+}
+
+void setupTimeAndTLS() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  
+  Serial.println("🕒 Syncing time for TLS...");
+  configTzTime("UTC0", "pool.ntp.org", "time.nist.gov", "time.cloudflare.com");
+  
+  time_t now = 0;
+  int attempts = 0;
+  while (now < 1700000000 && attempts < 40) { 
+    delay(1000); 
+    time(&now); 
+    if (attempts % 10 == 0) Serial.print(".");
+    attempts++;
+  }
+  Serial.println();
+  
+  if (now > 1700000000) {
+    Serial.println("✅ Time synced successfully");
+    wifiClient.setInsecure(); // Using insecure mode for stability
+    wifiClient.setHandshakeTimeout(30);
+    wifiClient.setTimeout(30000);
+  } else {
+    Serial.println("⚠️ Time sync failed");
+  }
+}
+
+bool connectToNetwork(const String& ssid, const String& password = "") {
+  String usePassword = password;
+  
+  // Find password if not provided
+  if (usePassword == "") {
+    for (int i = 0; i < savedNetworkCount; i++) {
+      if (savedNetworks[i].ssid == ssid) {
+        usePassword = savedNetworks[i].password;
+        break;
+      }
+    }
+  }
+  
+  Serial.printf("🔄 Connecting to '%s'...\n", ssid.c_str());
+  WiFi.begin(ssid.c_str(), usePassword.c_str());
+  
+  unsigned long startTime = millis();
+  while (WiFi.status() != WL_CONNECTED && millis() - startTime < 15000) {
+    delay(500);
+    Serial.print(".");
+  }
+  Serial.println();
+  
+  if (WiFi.status() == WL_CONNECTED) {
+    currentSSID = ssid;
+    Serial.printf("✅ Connected to '%s' - IP: %s\n", ssid.c_str(), WiFi.localIP().toString().c_str());
+    setupTimeAndTLS();
+    return true;
+  } else {
+    Serial.printf("❌ Failed to connect to '%s'\n", ssid.c_str());
+    return false;
+  }
+}
+
+void autoConnectToSavedNetworks() {
+  if (WiFi.status() == WL_CONNECTED) return;
+  
+  Serial.println("🔍 Auto-connecting to saved networks...");
+  scanAndMergeNetworks();
+  
+  // Try to connect to saved networks in order of signal strength
+  for (int attempt = 0; attempt < 3; attempt++) {
+    int bestRSSI = -100;
+    int bestIndex = -1;
+    
+    for (int i = 0; i < savedNetworkCount; i++) {
+      if (savedNetworks[i].rssi > bestRSSI) {
+        bestRSSI = savedNetworks[i].rssi;
+        bestIndex = i;
+      }
+    }
+    
+    if (bestIndex >= 0) {
+      if (connectToNetwork(savedNetworks[bestIndex].ssid)) {
+        return; // Successfully connected
+      }
+      savedNetworks[bestIndex].rssi = -200; // Mark as tried
+    } else {
+      break; // No more networks to try
+    }
+  }
+  
+  Serial.println("⚠️ Could not auto-connect to any saved network");
+}
+
+// ---------- Device Settings ----------
+void loadDeviceSettings() {
+  prefs.begin("device", true);
+  deviceName = prefs.getString("name", "ESP32-Scooter");
+  arabicUI = prefs.getBool("arabic", false);
+  prefs.end();
+}
+
+void saveDeviceSettings() {
+  prefs.begin("device", false);
+  prefs.putString("name", deviceName);
+  prefs.putBool("arabic", arabicUI);
+  prefs.end();
+}
+
+// ---------- Enhanced Web Interface ----------
+String getLanguageStrings(const String& key) {
+  if (!arabicUI) {
+    // English strings
+    if (key == "title") return "ESP32 Smart Controller";
+    if (key == "dashboard") return "Dashboard";
+    if (key == "networks") return "WiFi Networks"; 
+    if (key == "settings") return "Settings";
+    if (key == "outputs") return "Control Outputs";
+    if (key == "connected") return "Connected";
+    if (key == "disconnected") return "Disconnected";
+    if (key == "connect") return "Connect";
+    if (key == "forget") return "Forget";
+    if (key == "scan") return "Scan Networks";
+    if (key == "device_name") return "Device Name";
+    if (key == "language") return "Language";
+    if (key == "english") return "English";
+    if (key == "arabic") return "العربية";
+    if (key == "save") return "Save";
+    if (key == "mqtt_config") return "MQTT Configuration";
+    if (key == "system_info") return "System Information";
+    return key;
+  } else {
+    // Arabic strings
+    if (key == "title") return "متحكم ESP32 الذكي";
+    if (key == "dashboard") return "لوحة التحكم";
+    if (key == "networks") return "شبكات الواي فاي";
+    if (key == "settings") return "الإعدادات";
+    if (key == "outputs") return "التحكم في المخارج";
+    if (key == "connected") return "متصل";
+    if (key == "disconnected") return "غير متصل";
+    if (key == "connect") return "اتصال";
+    if (key == "forget") return "نسيان";
+    if (key == "scan") return "بحث عن الشبكات";
+    if (key == "device_name") return "اسم الجهاز";
+    if (key == "language") return "اللغة";
+    if (key == "english") return "English";
+    if (key == "arabic") return "العربية";
+    if (key == "save") return "حفظ";
+    if (key == "mqtt_config") return "إعدادات MQTT";
+    if (key == "system_info") return "معلومات النظام";
+    return key;
+  }
+}
+
+String getEnhancedCSS() {
+  return F(R"CSS(
+:root{
+  --bg:#0a0e1a;--surface:#111827;--surface-2:#1f2937;--primary:#3b82f6;
+  --primary-dark:#2563eb;--success:#10b981;--warning:#f59e0b;--error:#ef4444;
+  --text:#f9fafb;--text-muted:#9ca3af;--border:#374151;--shadow:rgba(0,0,0,0.25)
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{
+  font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',Roboto,sans-serif;
+  background:linear-gradient(135deg,var(--bg) 0%,#1e293b 100%);
+  color:var(--text);min-height:100vh
+}
+.container{max-width:1200px;margin:0 auto;padding:1rem}
+.header{
+  background:rgba(17,24,39,0.8);backdrop-filter:blur(10px);
+  border-bottom:1px solid var(--border);padding:1rem 0;margin-bottom:2rem;
+  position:sticky;top:0;z-index:100
+}
+.nav{display:flex;align-items:center;justify-content:space-between;flex-wrap:wrap}
+.logo{display:flex;align-items:center;gap:0.5rem;font-size:1.25rem;font-weight:bold}
+.nav-links{display:flex;gap:1rem}
+.nav-link{
+  color:var(--text-muted);text-decoration:none;padding:0.5rem 1rem;
+  border-radius:0.5rem;transition:all 0.2s;font-weight:500
+}
+.nav-link:hover,.nav-link.active{color:var(--primary);background:rgba(59,130,246,0.1)}
+.card{
+  background:var(--surface);border:1px solid var(--border);border-radius:1rem;
+  padding:1.5rem;margin-bottom:1.5rem;box-shadow:0 4px 6px var(--shadow)
+}
+.card-header{display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem}
+.card-title{font-size:1.1rem;font-weight:600;display:flex;align-items:center;gap:0.5rem}
+.grid{display:grid;gap:1.5rem}
+.grid-2{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.grid-3{grid-template-columns:repeat(auto-fit,minmax(250px,1fr))}
+.form-group{margin-bottom:1rem}
+.form-group label{display:block;margin-bottom:0.5rem;font-weight:500;color:var(--text)}
+.form-control{
+  width:100%;padding:0.75rem;background:var(--surface-2);border:1px solid var(--border);
+  border-radius:0.5rem;color:var(--text);font-size:1rem;transition:border-color 0.2s
+}
+.form-control:focus{outline:none;border-color:var(--primary);box-shadow:0 0 0 3px rgba(59,130,246,0.1)}
+.btn{
+  padding:0.75rem 1.5rem;border:none;border-radius:0.5rem;font-weight:500;
+  cursor:pointer;transition:all 0.2s;display:inline-flex;align-items:center;gap:0.5rem;
+  text-decoration:none;font-size:0.9rem
+}
+.btn-primary{background:var(--primary);color:white}
+.btn-primary:hover{background:var(--primary-dark);transform:translateY(-1px)}
+.btn-success{background:var(--success);color:white}
+.btn-warning{background:var(--warning);color:white}
+.btn-danger{background:var(--error);color:white}
+.btn-secondary{background:var(--surface-2);color:var(--text);border:1px solid var(--border)}
+.btn-sm{padding:0.5rem 1rem;font-size:0.8rem}
+.badge{
+  padding:0.25rem 0.75rem;border-radius:999px;font-size:0.75rem;font-weight:600;
+  display:inline-flex;align-items:center;gap:0.25rem
+}
+.badge-success{background:rgba(16,185,129,0.2);color:var(--success);border:1px solid rgba(16,185,129,0.3)}
+.badge-warning{background:rgba(245,158,11,0.2);color:var(--warning);border:1px solid rgba(245,158,11,0.3)}
+.badge-error{background:rgba(239,68,68,0.2);color:var(--error);border:1px solid rgba(239,68,68,0.3)}
+.toggle{
+  position:relative;width:3.5rem;height:1.75rem;background:var(--surface-2);
+  border:2px solid var(--border);border-radius:999px;cursor:pointer;transition:all 0.3s
+}
+.toggle.on{background:var(--primary);border-color:var(--primary)}
+.toggle-knob{
+  position:absolute;top:0.125rem;left:0.125rem;width:1.25rem;height:1.25rem;
+  background:white;border-radius:999px;transition:transform 0.3s;
+  box-shadow:0 2px 4px rgba(0,0,0,0.2)
+}
+.toggle.on .toggle-knob{transform:translateX(1.75rem)}
+.network-item{
+  display:flex;align-items:center;justify-content:space-between;
+  padding:1rem;background:var(--surface-2);border-radius:0.5rem;margin-bottom:0.5rem
+}
+.network-info{flex:1}
+.network-name{font-weight:500;margin-bottom:0.25rem}
+.network-details{color:var(--text-muted);font-size:0.8rem}
+.network-actions{display:flex;gap:0.5rem}
+.signal-strength{display:flex;align-items:center;gap:0.25rem;color:var(--text-muted)}
+.hidden{display:none}
+.loading{opacity:0.6;pointer-events:none}
+.status-indicator{
+  width:0.75rem;height:0.75rem;border-radius:999px;
+  display:inline-block;margin-right:0.5rem
+}
+.status-online{background:var(--success)}
+.status-offline{background:var(--error)}
+@media(max-width:768px){
+  .container{padding:0.5rem}
+  .nav{flex-direction:column;gap:1rem}
+  .grid-2,.grid-3{grid-template-columns:1fr}
+  .network-item{flex-direction:column;align-items:stretch;gap:1rem}
+  .network-actions{justify-content:center}
+}
+.rtl{direction:rtl;text-align:right}
+.rtl .nav-links{flex-direction:row-reverse}
+.rtl .toggle-knob{left:auto;right:0.125rem}
+.rtl .toggle.on .toggle-knob{transform:translateX(-1.75rem)}
+)CSS");
+}
+
+String buildPage(const String& title, const String& content, const String& activeNav = "") {
+  String page = "<!DOCTYPE html><html" + String(arabicUI ? " class='rtl'" : "") + "><head>";
+  page += "<meta charset='utf-8'><meta name='viewport' content='width=device-width,initial-scale=1'>";
+  page += "<title>" + getLanguageStrings("title") + "</title>";
+  page += "<style>" + getEnhancedCSS() + "</style></head><body>";
+  
+  // Header
+  page += "<header class='header'><div class='container'><nav class='nav'>";
+  page += "<div class='logo'>⚡ " + deviceName + "</div>";
+  page += "<div class='nav-links'>";
+  page += "<a href='/' class='nav-link";
+  if (activeNav == "dashboard") page += " active";
+  page += "'>" + getLanguageStrings("dashboard") + "</a>";
+  page += "<a href='/networks' class='nav-link";
+  if (activeNav == "networks") page += " active";
+  page += "'>" + getLanguageStrings("networks") + "</a>";
+  page += "<a href='/settings' class='nav-link";
+  if (activeNav == "settings") page += " active";
+  page += "'>" + getLanguageStrings("settings") + "</a>";
+  page += "</div></nav></div></header>";
+  
+  // Content
+  page += "<main class='container'>" + content + "</main>";
+  
+  // Scripts
+  page += "<script>";
+  page += "async function api(endpoint,data){";
+  page += "const opt={method:data?'POST':'GET'};";
+  page += "if(data){opt.headers={'Content-Type':'application/json'};opt.body=JSON.stringify(data);}";
+  page += "const r=await fetch('/api/'+endpoint,opt);";
+  page += "return r.json();}";
+  page += "function updateStatus(){api('status').then(d=>{";
+  page += "const t1=document.getElementById('toggle1');";
+  page += "const t2=document.getElementById('toggle2');";
+  page += "if(t1){t1.className='toggle'+(d.out1?' on':'');}";
+  page += "if(t2){t2.className='toggle'+(d.out2?' on':'');}";
+  page += "}).catch(e=>console.log('Status update failed'));}";
+  page += "async function toggleOutput(n){";
+  page += "try{await api('toggle',{output:n});updateStatus();}catch(e){console.log('Toggle failed');}}";
+  page += "setInterval(updateStatus,3000);updateStatus();";
+  page += "</script></body></html>";
+  
+  return page;
+}
+
+// ---------- Page Handlers ----------
+void handleDashboard() {
+  String content = "<div class='grid grid-2'>";
+  
+  // Status Card
+  content += "<div class='card'><div class='card-header'><h3 class='card-title'>📊 Status</h3></div>";
+  if (WiFi.status() == WL_CONNECTED) {
+    content += "<div style='margin-bottom:1rem'><span class='status-indicator status-online'></span>" + getLanguageStrings("connected") + " to <strong>" + currentSSID + "</strong></div>";
+    content += "<div style='color:var(--text-muted);font-size:0.9rem'>IP: " + WiFi.localIP().toString() + " | Signal: " + String(WiFi.RSSI()) + " dBm</div>";
+  } else {
+    content += "<div><span class='status-indicator status-offline'></span>" + getLanguageStrings("disconnected") + "</div>";
+  }
   
   // MQTT Status
-  html += F("<div class='row'><div>MQTT Status</div><div class='badge ");
   if (mqtt_enable) {
     if (mqtt.connected()) {
-      html += F("ok'>Connected");
+      content += "<div style='margin-top:1rem'><span class='badge badge-success'>MQTT Connected</span></div>";
     } else {
-      html += F("warn'>Enabled but Disconnected");
+      content += "<div style='margin-top:1rem'><span class='badge badge-warning'>MQTT Disconnected</span></div>";
     }
-  } else {
-    html += F("muted' style='opacity:0.6'>Disabled");
   }
-  html += F("</div></div>");
   
-  if (mqtt_enable && mqtt_host.length() > 0) {
-    html += F("<div class='row'><div>Broker</div><div><code>");
-    html += mqtt_host + ":" + String(mqtt_port);
-    html += F("</code></div></div>");
+  content += "</div>";
+  
+  // Controls Card
+  content += "<div class='card'><div class='card-header'><h3 class='card-title'>🎛️ " + getLanguageStrings("outputs") + "</h3></div>";
+  
+  content += "<div class='form-group'>";
+  content += "<div style='display:flex;align-items:center;justify-content:space-between;margin-bottom:1rem'>";
+  content += "<label>OUT1 (GPIO 2)</label>";
+  content += "<div id='toggle1' class='toggle' onclick='toggleOutput(1)'><div class='toggle-knob'></div></div>";
+  content += "</div>";
+  
+  content += "<div style='display:flex;align-items:center;justify-content:space-between'>";
+  content += "<label>OUT2 (GPIO 5)</label>";
+  content += "<div id='toggle2' class='toggle' onclick='toggleOutput(2)'><div class='toggle-knob'></div></div>";
+  content += "</div>";
+  content += "</div></div>";
+  
+  content += "</div>";
+  
+  // System Info Card
+  content += "<div class='card'><div class='card-header'><h3 class='card-title'>ℹ️ " + getLanguageStrings("system_info") + "</h3></div>";
+  content += "<div style='display:grid;gap:0.5rem;font-size:0.9rem'>";
+  content += "<div style='display:flex;justify-content:space-between'><span>Device ID:</span><code>" + chipIdStr + "</code></div>";
+  content += "<div style='display:flex;justify-content:space-between'><span>Uptime:</span><span>" + String(millis()/1000/60) + "min</span></div>";
+  content += "<div style='display:flex;justify-content:space-between'><span>Free Memory:</span><span>" + String(ESP.getFreeHeap()/1024) + "KB</span></div>";
+  content += "<div style='display:flex;justify-content:space-between'><span>Flash Size:</span><span>" + String(ESP.getFlashChipSize()/1024/1024) + "MB</span></div>";
+  content += "</div></div>";
+  
+  server.send(200, "text/html", buildPage("Dashboard", content, "dashboard"));
+}
+
+void handleNetworks() {
+  // Trigger network scan
+  scanAndMergeNetworks();
+  
+  String content = "<div class='card'>";
+  content += "<div class='card-header'>";
+  content += "<h3 class='card-title'>📡 " + getLanguageStrings("networks") + "</h3>";
+  content += "<button class='btn btn-primary btn-sm' onclick='window.location.reload()'>" + getLanguageStrings("scan") + "</button>";
+  content += "</div>";
+  
+  // Current connection
+  if (WiFi.status() == WL_CONNECTED) {
+    content += "<div class='network-item' style='border:2px solid var(--success)'>";
+    content += "<div class='network-info'>";
+    content += "<div class='network-name'>📶 " + currentSSID + "</div>";
+    content += "<div class='network-details'>" + getLanguageStrings("connected") + " • " + WiFi.localIP().toString() + " • " + String(WiFi.RSSI()) + " dBm</div>";
+    content += "</div></div>";
   }
-
-  html += F("<form action='/saveMqtt' method='get' style='display:flex;flex-direction:column;gap:12px;margin-top:16px'>");
-
-  // Enable checkbox
-  html += F("<label style='display:flex;align-items:center;gap:8px'>");
-  html += F("<input type='checkbox' name='enable' value='1'");
-  if (mqtt_enable) html += F(" checked");
-  html += F("> Enable MQTT Connection</label>");
-
-  html += F("<div style='display:grid;grid-template-columns:1fr 1fr;gap:10px'>");
-
-  // Host & Port
-  html += F("<input name='host' type='text' placeholder='Broker (e.g., xxx.s1.eu.hivemq.cloud)' value='");
-  html += mqtt_host;
-  html += F("'/>");
-
-  html += F("<input name='port' type='number' min='1' max='65535' placeholder='8883' value='");
-  html += String(mqtt_port);
-  html += F("'/>");
-
-  // Username & Password
-  html += F("<input name='user' type='text' placeholder='Username' value='");
-  html += mqtt_user;
-  html += F("'/>");
-
-  html += F("<input name='pass' type='password' placeholder='Password'/>");
-
-  // Topic base
-  html += F("<input name='base' type='text' placeholder='Topic prefix' value='");
-  html += mqtt_base;
-  html += F("'/>");
-
-  html += F("</div>"); // end grid
-
-  // Options
-  html += F("<div style='display:flex;gap:20px;flex-wrap:wrap'>");
   
-  html += F("<label style='display:flex;align-items:center;gap:6px'>");
-  html += F("<input type='checkbox' name='clean' value='1'");
-  if (mqtt_clean) html += F(" checked");
-  html += F("> Clean Session</label>");
+  // Saved networks
+  content += "<h4 style='margin:1.5rem 0 1rem 0;color:var(--text-muted)'>Saved Networks</h4>";
+  
+  bool foundSaved = false;
+  for (int i = 0; i < savedNetworkCount; i++) {
+    if (savedNetworks[i].ssid == currentSSID) continue; // Skip current connection
+    
+    foundSaved = true;
+    content += "<div class='network-item'>";
+    content += "<div class='network-info'>";
+    content += "<div class='network-name'>💾 " + savedNetworks[i].ssid + "</div>";
+    
+    String status = "Saved";
+    if (savedNetworks[i].rssi > -100) {
+      status += " • " + String(savedNetworks[i].rssi) + " dBm";
+      if (savedNetworks[i].rssi > -50) status += " 📶📶📶📶";
+      else if (savedNetworks[i].rssi > -60) status += " 📶📶📶";
+      else if (savedNetworks[i].rssi > -70) status += " 📶📶";
+      else status += " 📶";
+    }
+    
+    content += "<div class='network-details'>" + status + "</div>";
+    content += "</div>";
+    content += "<div class='network-actions'>";
+    content += "<button class='btn btn-success btn-sm' onclick='connectToNetwork(\"" + savedNetworks[i].ssid + "\")'>" + getLanguageStrings("connect") + "</button>";
+    content += "<button class='btn btn-danger btn-sm' onclick='forgetNetwork(\"" + savedNetworks[i].ssid + "\")'>" + getLanguageStrings("forget") + "</button>";
+    content += "</div></div>";
+  }
+  
+  if (!foundSaved) {
+    content += "<div style='text-align:center;color:var(--text-muted);padding:2rem'>No saved networks</div>";
+  }
+  
+  // Available networks
+  content += "<h4 style='margin:1.5rem 0 1rem 0;color:var(--text-muted)'>Available Networks</h4>";
+  
+  bool foundAvailable = false;
+  for (int i = savedNetworkCount; i < MAX_NETWORKS; i++) {
+    if (savedNetworks[i].ssid == "" || savedNetworks[i].ssid == currentSSID) continue;
+    
+    // Skip if already saved
+    bool isSaved = false;
+    for (int j = 0; j < savedNetworkCount; j++) {
+      if (savedNetworks[j].ssid == savedNetworks[i].ssid) {
+        isSaved = true;
+        break;
+      }
+    }
+    if (isSaved) continue;
+    
+    foundAvailable = true;
+    content += "<div class='network-item'>";
+    content += "<div class='network-info'>";
+    content += "<div class='network-name'>📡 " + savedNetworks[i].ssid + "</div>";
+    
+    String signalStr = String(savedNetworks[i].rssi) + " dBm ";
+    if (savedNetworks[i].rssi > -50) signalStr += "📶📶📶📶";
+    else if (savedNetworks[i].rssi > -60) signalStr += "📶📶📶";
+    else if (savedNetworks[i].rssi > -70) signalStr += "📶📶";
+    else signalStr += "📶";
+    
+    content += "<div class='network-details'>" + signalStr + "</div>";
+    content += "</div>";
+    content += "<div class='network-actions'>";
+    content += "<button class='btn btn-primary btn-sm' onclick='promptConnect(\"" + savedNetworks[i].ssid + "\")'>" + getLanguageStrings("connect") + "</button>";
+    content += "</div></div>";
+  }
+  
+  if (!foundAvailable) {
+    content += "<div style='text-align:center;color:var(--text-muted);padding:2rem'>No new networks found</div>";
+  }
+  
+  content += "</div>";
+  
+  // Add JavaScript for network operations
+  content += "<script>";
+  content += "async function connectToNetwork(ssid){";
+  content += "try{";
+  content += "const response = await fetch('/api/connect', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid})});";
+  content += "const result = await response.json();";
+  content += "if(result.success) window.location.reload(); else alert('Connection failed');";
+  content += "}catch(e){alert('Error connecting');}}";
+  
+  content += "async function forgetNetwork(ssid){";
+  content += "if(!confirm('Forget network: '+ssid+'?')) return;";
+  content += "try{";
+  content += "await fetch('/api/forget', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid})});";
+  content += "window.location.reload();";
+  content += "}catch(e){alert('Error forgetting network');}}";
+  
+  content += "function promptConnect(ssid){";
+  content += "const password = prompt('Enter password for: '+ssid);";
+  content += "if(password !== null) connectWithPassword(ssid, password);}";
+  
+  content += "async function connectWithPassword(ssid, password){";
+  content += "try{";
+  content += "const response = await fetch('/api/connect', {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({ssid:ssid,password:password})});";
+  content += "const result = await response.json();";
+  content += "if(result.success) window.location.reload(); else alert('Connection failed: Wrong password?');";
+  content += "}catch(e){alert('Error connecting');}}";
+  content += "</script>";
+  
+  server.send(200, "text/html", buildPage("Networks", content, "networks"));
+}
 
-  html += F("<label style='display:flex;align-items:center;gap:6px'>");
-  html += F("<input type='checkbox' name='lwt' value='1'");
-  if (mqtt_lwt) html += F(" checked");
-  html += F("> Last Will</label>");
-
-  html += F("</div>");
-
-  // Device info
-  html += F("<div class='muted'>Device ID: <code>");
-  html += chipIdStr;
-  html += F("</code></div>");
-
-  // Topic examples
+void handleSettings() {
+  String content = "<div class='grid grid-2'>";
+  
+  // Device Settings
+  content += "<div class='card'>";
+  content += "<div class='card-header'><h3 class='card-title'>⚙️ Device Settings</h3></div>";
+  content += "<form action='/api/device-settings' method='post'>";
+  
+  content += "<div class='form-group'>";
+  content += "<label for='deviceName'>" + getLanguageStrings("device_name") + "</label>";
+  content += "<input type='text' id='deviceName' name='deviceName' class='form-control' value='" + deviceName + "' maxlength='30'>";
+  content += "</div>";
+  
+  content += "<div class='form-group'>";
+  content += "<label for='language'>" + getLanguageStrings("language") + "</label>";
+  content += "<select id='language' name='language' class='form-control'>";
+  content += "<option value='0'" + String(!arabicUI ? " selected" : "") + ">" + getLanguageStrings("english") + "</option>";
+  content += "<option value='1'" + String(arabicUI ? " selected" : "") + ">" + getLanguageStrings("arabic") + "</option>";
+  content += "</select></div>";
+  
+  content += "<button type='submit' class='btn btn-primary'>" + getLanguageStrings("save") + "</button>";
+  content += "</form></div>";
+  
+  // MQTT Settings
+  content += "<div class='card'>";
+  content += "<div class='card-header'><h3 class='card-title'>📡 " + getLanguageStrings("mqtt_config") + "</h3></div>";
+  content += "<form action='/api/mqtt-settings' method='post'>";
+  
+  content += "<div class='form-group'>";
+  content += "<label style='display:flex;align-items:center;gap:0.5rem'>";
+  content += "<input type='checkbox' name='enabled'" + String(mqtt_enable ? " checked" : "") + "> Enable MQTT";
+  content += "</label></div>";
+  
+  content += "<div class='grid grid-2'>";
+  content += "<div class='form-group'>";
+  content += "<label for='mqttHost'>Broker Host</label>";
+  content += "<input type='text' id='mqttHost' name='host' class='form-control' value='" + mqtt_host + "' placeholder='xxx.s1.eu.hivemq.cloud'>";
+  content += "</div>";
+  
+  content += "<div class='form-group'>";
+  content += "<label for='mqttPort'>Port</label>";
+  content += "<input type='number' id='mqttPort' name='port' class='form-control' value='" + String(mqtt_port) + "' min='1' max='65535'>";
+  content += "</div>";
+  
+  content += "<div class='form-group'>";
+  content += "<label for='mqttUser'>Username</label>";
+  content += "<input type='text' id='mqttUser' name='username' class='form-control' value='" + mqtt_user + "'>";
+  content += "</div>";
+  
+  content += "<div class='form-group'>";
+  content += "<label for='mqttPass'>Password</label>";
+  content += "<input type='password' id='mqttPass' name='password' class='form-control' placeholder='Enter new password'>";
+  content += "</div></div>";
+  
+  content += "<div class='form-group'>";
+  content += "<label for='mqttTopic'>Topic Base</label>";
+  content += "<input type='text' id='mqttTopic' name='topic' class='form-control' value='" + mqtt_base + "'>";
+  content += "</div>";
+  
   if (mqtt_base.length() > 0) {
-    html += F("<div class='muted' style='margin-top:8px;line-height:1.4'>");
-    html += F("📤 State: <code>");
-    html += mqtt_base + "/" + chipIdStr + "/state";
-    html += F("</code><br>📥 Commands: <code>");
-    html += mqtt_base + "/" + chipIdStr + "/cmd";
-    html += F("</code></div>");
+    content += "<div style='background:var(--surface-2);padding:1rem;border-radius:0.5rem;margin-bottom:1rem'>";
+    content += "<div style='color:var(--text-muted);font-size:0.8rem;margin-bottom:0.5rem'>Topics:</div>";
+    content += "<div style='font-family:monospace;font-size:0.8rem'>";
+    content += "📤 State: " + mqtt_base + "/" + chipIdStr + "/state<br>";
+    content += "📥 Commands: " + mqtt_base + "/" + chipIdStr + "/cmd";
+    content += "</div></div>";
   }
-
-  html += F("<button type='submit' style='margin-top:10px'>💾 Save MQTT Settings</button>");
-  html += F("</form></div>"); // end MQTT card
-
-  // System info card
-  html += F("<div class='card'><h3>ℹ️ System Info</h3>");
-  html += F("<div class='row'><div>Chip ID</div><div><code>");
-  html += chipIdStr;
-  html += F("</code></div></div>");
   
-  html += F("<div class='row'><div>Uptime</div><div>");
-  unsigned long uptime = millis() / 1000;
-  html += String(uptime / 3600) + "h " + String((uptime % 3600) / 60) + "m";
-  html += F("</div></div>");
+  content += "<button type='submit' class='btn btn-primary'>" + getLanguageStrings("save") + "</button>";
+  content += "</form></div>";
   
-  html += F("<div class='row'><div>Free Heap</div><div>");
-  html += String(ESP.getFreeHeap() / 1024);
-  html += F(" KB</div></div>");
+  content += "</div>";
   
-  html += F("<div class='row'><div>Flash Size</div><div>");
-  html += String(ESP.getFlashChipSize() / (1024*1024));
-  html += F(" MB</div></div>");
+  // Factory Reset
+  content += "<div class='card' style='border-color:var(--error)'>";
+  content += "<div class='card-header'><h3 class='card-title'>⚠️ Danger Zone</h3></div>";
+  content += "<p style='color:var(--text-muted);margin-bottom:1rem'>Reset all settings to factory defaults. This will remove all saved networks and configurations.</p>";
+  content += "<button class='btn btn-danger' onclick='factoryReset()'>Factory Reset</button>";
+  content += "</div>";
   
-  html += F("</div>"); // end system info card
-
-  html += htmlFooter();
-
-  // Enhanced JavaScript
-  html.replace("</div></body></html>",
-    F(
-      "</div>"
-      "<script>"
-      "const t1=document.getElementById('t1');"
-      "const t2=document.getElementById('t2');"
-      "let isOnline=true;"
-      
-      "function applyStates(s){"
-      " if(s.out1)t1.classList.add('on'); else t1.classList.remove('on');"
-      " if(s.out2)t2.classList.add('on'); else t2.classList.remove('on');"
-      "}"
-      
-      "async function fetchState(){"
-      " try{"
-      "  const r=await fetch('/api/state',{timeout:3000});"
-      "  if(r.ok){"
-      "   const s=await r.json();"
-      "   applyStates(s);"
-      "   if(!isOnline){isOnline=true;console.log('Connection restored');}"
-      "  }"
-      " }catch(e){"
-      "  if(isOnline){isOnline=false;console.log('Connection lost');}"
-      " }"
-      "}"
-      
-      "async function setOut(out,val){"
-      " try{"
-      "  const r=await fetch(`/api/set?out=${out}&val=${val}`,{timeout:2000});"
-      "  if(r.ok) fetchState();"
-      " }catch(e){console.log('Failed to set output');}"
-      "}"
-      
-      "t1.addEventListener('click',()=>{const on=t1.classList.contains('on'); setOut(1,on?0:1);});"
-      "t2.addEventListener('click',()=>{const on=t2.classList.contains('on'); setOut(2,on?0:1);});"
-      
-      "function copyIP(){"
-      " const el=document.getElementById('ip');"
-      " if(!el) return;"
-      " navigator.clipboard.writeText(el.textContent).then(()=>{"
-      "  el.style.background='#27c93f22';"
-      "  setTimeout(()=>el.style.background='',1000);"
-      " }).catch(()=>console.log('Copy failed'));"
-      "}"
-      
-      "fetchState();"
-      "setInterval(fetchState, 3000);"
-      "</script></body></html>"
-    )
-  );
-
-  server.send(200, "text/html", html);
+  content += "<script>";
+  content += "function factoryReset(){";
+  content += "if(confirm('Are you sure? This will reset ALL settings and restart the device.')){";
+  content += "fetch('/api/factory-reset',{method:'POST'}).then(()=>{";
+  content += "alert('Device will restart in 3 seconds...');";
+  content += "setTimeout(()=>window.location.href='/',3000);";
+  content += "});}}";
+  content += "</script>";
+  
+  server.send(200, "text/html", buildPage("Settings", content, "settings"));
 }
 
-// ---------- APIs ----------
-void handleWiFi(){
-  String s = server.arg("ssid");
-  String p = server.arg("pass");
-  if (s.length()){
-    saveWiFi(s, p);
-    loadWiFi();
-    delay(1000);
-    connectSTAIfSaved();
-  }
-  server.sendHeader("Location", "/");
-  server.send(303);
-}
-
-void handleAPIState(){
+// ---------- API Handlers ----------
+void handleAPIStatus() {
   String json = "{";
-  json += "\"out1\":"; json += (stateOut1 ? "true":"false"); json += ",";
-  json += "\"out2\":"; json += (stateOut2 ? "true":"false"); json += ",";
-  json += "\"wifi\":\""; json += (WiFi.status()==WL_CONNECTED ? "connected":"disconnected"); json += "\",";
-  json += "\"mqtt_enabled\":"; json += (mqtt_enable ? "true":"false"); json += ",";
-  json += "\"mqtt_connected\":"; json += (mqtt.connected() ? "true":"false"); json += ",";
-  json += "\"uptime\":"; json += millis()/1000; json += ",";
-  json += "\"free_heap\":"; json += ESP.getFreeHeap();
+  json += "\"out1\":" + String(stateOut1 ? "true" : "false") + ",";
+  json += "\"out2\":" + String(stateOut2 ? "true" : "false") + ",";
+  json += "\"wifi_connected\":" + String(WiFi.status() == WL_CONNECTED ? "true" : "false") + ",";
+  json += "\"ssid\":\"" + currentSSID + "\",";
+  json += "\"ip\":\"" + WiFi.localIP().toString() + "\",";
+  json += "\"mqtt_connected\":" + String(mqtt.connected() ? "true" : "false") + ",";
+  json += "\"uptime\":" + String(millis() / 1000) + ",";
+  json += "\"heap\":" + String(ESP.getFreeHeap());
   json += "}";
   server.send(200, "application/json", json);
 }
 
-void handleAPISet(){
-  int out = server.hasArg("out") ? server.arg("out").toInt() : 0;
-  int val = server.hasArg("val") ? server.arg("val").toInt() : -1;
-  bool ok=false;
-  
-  if (out==1 && (val==0 || val==1)){ 
-    stateOut1 = (val==1); 
-    ok=true; 
-    Serial.printf("🎛️ OUT1 set to %s via web\n", val==1?"ON":"OFF");
-  }
-  if (out==2 && (val==0 || val==1)){ 
-    stateOut2 = (val==1); 
-    ok=true; 
-    Serial.printf("🎛️ OUT2 set to %s via web\n", val==1?"ON":"OFF");
+void handleAPIToggle() {
+  if (!server.hasArg("plain")) {
+    server.send(400, "application/json", "{\"error\":\"No data\"}");
+    return;
   }
   
-  if (ok){
+  String body = server.arg("plain");
+  int output = 0;
+  
+  if (body.indexOf("\"output\":1") >= 0) output = 1;
+  else if (body.indexOf("\"output\":2") >= 0) output = 2;
+  
+  if (output == 1) {
+    stateOut1 = !stateOut1;
     applyOutputs();
     publishState("web");
-    handleAPIState();
+    server.send(200, "application/json", "{\"success\":true,\"out1\":" + String(stateOut1 ? "true" : "false") + "}");
+  } else if (output == 2) {
+    stateOut2 = !stateOut2;
+    applyOutputs();
+    publishState("web");
+    server.send(200, "application/json", "{\"success\":true,\"out2\":" + String(stateOut2 ? "true" : "false") + "}");
   } else {
-    server.send(400, "application/json", "{\"error\":\"Invalid parameters. Use out=1|2 and val=0|1\"}");
+    server.send(400, "application/json", "{\"error\":\"Invalid output\"}");
   }
 }
 
-void handleSaveMqtt(){
-  mqtt_enable = server.hasArg("enable");
-  mqtt_host   = server.arg("host");
-  
-  long p = server.hasArg("port") ? server.arg("port").toInt() : 8883;
-  if (p < 1) p = 1;
-  if (p > 65535) p = 65535;
-  mqtt_port   = (uint16_t)p;
-  
-  mqtt_user   = server.arg("user");
-  String new_pass = server.arg("pass");
-  if (new_pass.length() > 0) {
-    mqtt_pass = new_pass;  // Only update password if provided
+void handleAPIConnect() {
+  if (!server.hasArg("plain")) {
+    server.send(400, "application/json", "{\"error\":\"No data\"}");
+    return;
   }
   
-  mqtt_base   = server.arg("base").length() ? server.arg("base") : "scooter";
-  mqtt_clean  = server.hasArg("clean");
-  mqtt_lwt    = server.hasArg("lwt");
+  String body = server.arg("plain");
+  
+  // Simple JSON parsing for SSID and password
+  int ssidStart = body.indexOf("\"ssid\":\"") + 8;
+  int ssidEnd = body.indexOf("\"", ssidStart);
+  String ssid = body.substring(ssidStart, ssidEnd);
+  
+  String password = "";
+  int passStart = body.indexOf("\"password\":\"");
+  if (passStart >= 0) {
+    passStart += 12;
+    int passEnd = body.indexOf("\"", passStart);
+    password = body.substring(passStart, passEnd);
+  }
+  
+  if (ssid.length() == 0) {
+    server.send(400, "application/json", "{\"error\":\"Invalid SSID\"}");
+    return;
+  }
+  
+  // Try to connect
+  bool success = connectToNetwork(ssid, password);
+  
+  if (success && password.length() > 0) {
+    addNetwork(ssid, password); // Save the network if connection successful
+  }
+  
+  server.send(200, "application/json", "{\"success\":" + String(success ? "true" : "false") + "}");
+}
+
+void handleAPIForget() {
+  if (!server.hasArg("plain")) {
+    server.send(400, "application/json", "{\"error\":\"No data\"}");
+    return;
+  }
+  
+  String body = server.arg("plain");
+  int ssidStart = body.indexOf("\"ssid\":\"") + 8;
+  int ssidEnd = body.indexOf("\"", ssidStart);
+  String ssid = body.substring(ssidStart, ssidEnd);
+  
+  bool success = removeNetwork(ssid);
+  server.send(200, "application/json", "{\"success\":" + String(success ? "true" : "false") + "}");
+}
+
+void handleAPIDeviceSettings() {
+  String newName = server.arg("deviceName");
+  String langStr = server.arg("language");
+  
+  if (newName.length() > 0 && newName.length() <= 30) {
+    deviceName = newName;
+  }
+  
+  arabicUI = (langStr == "1");
+  
+  saveDeviceSettings();
+  server.sendHeader("Location", "/settings");
+  server.send(303);
+}
+
+void handleAPIMQTTSettings() {
+  mqtt_enable = server.hasArg("enabled");
+  
+  if (server.arg("host").length() > 0) mqtt_host = server.arg("host");
+  if (server.arg("port").length() > 0) mqtt_port = server.arg("port").toInt();
+  if (server.arg("username").length() > 0) mqtt_user = server.arg("username");
+  if (server.arg("password").length() > 0) mqtt_pass = server.arg("password");
+  if (server.arg("topic").length() > 0) mqtt_base = server.arg("topic");
   
   saveMQTT();
   
-  Serial.println("💾 MQTT settings saved:");
-  Serial.printf("   Enable: %s\n", mqtt_enable ? "Yes" : "No");
-  Serial.printf("   Host: %s:%d\n", mqtt_host.c_str(), mqtt_port);
-  Serial.printf("   User: %s\n", mqtt_user.length() ? mqtt_user.c_str() : "(anonymous)");
-  Serial.printf("   Base: %s\n", mqtt_base.c_str());
-
-  // Reconnect MQTT if enabled and WiFi is connected
-  if (mqtt_enable && WiFi.status()==WL_CONNECTED && mqtt_host.length() > 0){
-    Serial.println("🔄 Reconnecting MQTT with new settings...");
-    mqtt.disconnect();
-    delay(1000);
-    lastMqttAttempt = 0; // Reset backoff
-    backoff = 1;
-    mqttConnectIfNeeded(true);
-  } else {
-    mqtt.disconnect();
-  }
-
-  server.sendHeader("Location", "/");
+  // Reconnect MQTT
+  if (mqtt.connected()) mqtt.disconnect();
+  lastMqttAttempt = 0;
+  mqttBackoff = 1;
+  
+  server.sendHeader("Location", "/settings");
   server.send(303);
 }
 
-// ---------- Legacy endpoints for backward compatibility ----------
-void handleLegacyOut1(){
-  if (server.hasArg("set")){ 
-    stateOut1 = server.arg("set")=="1"; 
-    applyOutputs(); 
-    publishState("legacy"); 
-    Serial.printf("🔄 OUT1 set to %s (legacy endpoint)\n", stateOut1?"ON":"OFF");
-  }
-  server.sendHeader("Location", "/"); 
-  server.send(303);
+void handleAPIFactoryReset() {
+  Serial.println("🔄 Factory reset initiated");
+  
+  // Clear all preferences
+  prefs.begin("networks", false);
+  prefs.clear();
+  prefs.end();
+  
+  prefs.begin("mqtt", false);
+  prefs.clear();
+  prefs.end();
+  
+  prefs.begin("device", false);
+  prefs.clear();
+  prefs.end();
+  
+  server.send(200, "application/json", "{\"success\":true}");
+  
+  delay(1000);
+  ESP.restart();
 }
 
-void handleLegacyOut2(){
-  if (server.hasArg("set")){ 
-    stateOut2 = server.arg("set")=="1"; 
-    applyOutputs(); 
-    publishState("legacy"); 
-    Serial.printf("🔄 OUT2 set to %s (legacy endpoint)\n", stateOut2?"ON":"OFF");
-  }
-  server.sendHeader("Location", "/"); 
-  server.send(303);
+// ---------- Web Server Setup ----------
+void setupWebServer() {
+  // Main pages
+  server.on("/", handleDashboard);
+  server.on("/networks", handleNetworks);
+  server.on("/settings", handleSettings);
+  
+  // API endpoints
+  server.on("/api/status", HTTP_GET, handleAPIStatus);
+  server.on("/api/toggle", HTTP_POST, handleAPIToggle);
+  server.on("/api/connect", HTTP_POST, handleAPIConnect);
+  server.on("/api/forget", HTTP_POST, handleAPIForget);
+  server.on("/api/device-settings", HTTP_POST, handleAPIDeviceSettings);
+  server.on("/api/mqtt-settings", HTTP_POST, handleAPIMQTTSettings);
+  server.on("/api/factory-reset", HTTP_POST, handleAPIFactoryReset);
+  
+  // 404 handler
+  server.onNotFound([]() {
+    server.send(404, "text/plain", "404: Page not found");
+  });
+  
+  server.begin();
+  Serial.println("✅ Web server started");
 }
 
-// ---------- Debug/Info endpoint ----------
-void handleDebugInfo(){
-  String info = "ESP32 Scooter Debug Info\n";
-  info += "========================\n\n";
-  
-  info += "System:\n";
-  info += "- Chip ID: " + chipIdStr + "\n";
-  info += "- Uptime: " + String(millis()/1000) + " seconds\n";
-  info += "- Free Heap: " + String(ESP.getFreeHeap()) + " bytes\n";
-  info += "- Flash Size: " + String(ESP.getFlashChipSize()) + " bytes\n\n";
-  
-  info += "WiFi:\n";
-  info += "- Status: " + String(WiFi.status() == WL_CONNECTED ? "Connected" : "Disconnected") + "\n";
-  if (WiFi.status() == WL_CONNECTED) {
-    info += "- SSID: " + ssid_saved + "\n";
-    info += "- IP: " + WiFi.localIP().toString() + "\n";
-    info += "- RSSI: " + String(WiFi.RSSI()) + " dBm\n";
-  }
-  info += "- AP IP: " + WiFi.softAPIP().toString() + "\n\n";
-  
-  info += "MQTT:\n";
-  info += "- Enabled: " + String(mqtt_enable ? "Yes" : "No") + "\n";
-  if (mqtt_enable) {
-    info += "- Host: " + mqtt_host + ":" + String(mqtt_port) + "\n";
-    info += "- Connected: " + String(mqtt.connected() ? "Yes" : "No") + "\n";
-    info += "- Username: " + (mqtt_user.length() ? mqtt_user : "(anonymous)") + "\n";
-    info += "- Topics:\n";
-    info += "  * State: " + topicState() + "\n";
-    info += "  * Command: " + topicCmd() + "\n";
-    info += "  * LWT: " + topicLWT() + "\n";
-  }
-  info += "\n";
-  
-  info += "Outputs:\n";
-  info += "- OUT1 (GPIO2): " + String(stateOut1 ? "ON" : "OFF") + "\n";
-  info += "- OUT2 (GPIO5): " + String(stateOut2 ? "ON" : "OFF") + "\n";
-  
-  time_t now;
-  time(&now);
-  if (now > 1700000000) {
-    info += "\nTime: " + String(ctime(&now));
-  }
-  
-  server.send(200, "text/plain", info);
-}
-
-// ---------- Web & OTA Setup ----------
-void setupAP(){
+// ---------- Setup AP Mode ----------
+void setupAP() {
   WiFi.mode(WIFI_AP_STA);
-  bool apStarted = WiFi.softAP("Scooter-Setup", "12345678");
-  if (apStarted) {
-    Serial.printf("✅ AP started: Scooter-Setup (password: 12345678)\n");
-    Serial.printf("   AP IP: %s\n", WiFi.softAPIP().toString().c_str());
+  String apName = deviceName + "-Setup";
+  bool success = WiFi.softAP(apName.c_str(), "12345678");
+  
+  if (success) {
+    Serial.printf("✅ AP Mode: %s (192.168.4.1)\n", apName.c_str());
   } else {
     Serial.println("❌ Failed to start AP");
   }
 }
 
-void setupWeb(){
-  // Main pages
-  server.on("/", handleRoot);
-  server.on("/wifi", handleWiFi);
-  server.on("/saveMqtt", handleSaveMqtt);
-  
-  // API endpoints
-  server.on("/api/state", handleAPIState);
-  server.on("/api/set", handleAPISet);
-  server.on("/debug", handleDebugInfo);
-  
-  // Legacy endpoints (backward compatibility)
-  server.on("/out1", handleLegacyOut1);
-  server.on("/out2", handleLegacyOut2);
-  
-  // 404 handler
-  server.onNotFound([](){
-    String message = "404 - Path not found\n\n";
-    message += "Available endpoints:\n";
-    message += "- /           (Main interface)\n";
-    message += "- /api/state  (JSON status)\n";
-    message += "- /api/set    (Control outputs)\n";
-    message += "- /debug      (Debug info)\n";
-    server.send(404, "text/plain", message);
-  });
-  
-  server.begin();
-  Serial.println("✅ HTTP server started on port 80");
-}
-
-void setupOTA(){
-  if (MDNS.begin("scooter")){
-    Serial.println("✅ mDNS responder started: http://scooter.local");
-    // Add service to mDNS
-    MDNS.addService("http", "tcp", 80);
-  } else {
-    Serial.println("⚠️ mDNS setup failed");
-  }
-  
-  ArduinoOTA.setHostname("scooter");
-  ArduinoOTA.setPassword("scooter123"); // Set OTA password for security
+// ---------- OTA Setup ----------
+void setupOTA() {
+  ArduinoOTA.setHostname(deviceName.c_str());
+  ArduinoOTA.setPassword("update123");
   
   ArduinoOTA.onStart([]() {
-    String type = (ArduinoOTA.getCommand() == U_FLASH) ? "sketch" : "filesystem";
-    Serial.println("🔄 OTA Update started: " + type);
-    mqtt.disconnect(); // Disconnect MQTT during update
+    Serial.println("🔄 OTA Update starting...");
+    if (mqtt.connected()) mqtt.disconnect();
   });
   
   ArduinoOTA.onEnd([]() {
     Serial.println("\n✅ OTA Update completed");
   });
   
-  ArduinoOTA.onProgress([](unsigned int progress, unsigned int total) {
-    Serial.printf("OTA Progress: %u%%\r", (progress / (total / 100)));
-  });
-  
   ArduinoOTA.onError([](ota_error_t error) {
-    Serial.printf("❌ OTA Error[%u]: ", error);
-    if (error == OTA_AUTH_ERROR) Serial.println("Auth Failed");
-    else if (error == OTA_BEGIN_ERROR) Serial.println("Begin Failed");
-    else if (error == OTA_CONNECT_ERROR) Serial.println("Connect Failed");
-    else if (error == OTA_RECEIVE_ERROR) Serial.println("Receive Failed");
-    else if (error == OTA_END_ERROR) Serial.println("End Failed");
+    Serial.printf("❌ OTA Error: %u\n", error);
   });
   
   ArduinoOTA.begin();
-  Serial.println("✅ OTA ready");
-}
-
-// ---------- Status monitoring ----------
-void printSystemStatus() {
-  static unsigned long lastStatusPrint = 0;
-  if (millis() - lastStatusPrint > 30000) { // Every 30 seconds
-    lastStatusPrint = millis();
-    
-    Serial.println("\n📊 === System Status ===");
-    Serial.printf("⏱️  Uptime: %lu seconds\n", millis()/1000);
-    Serial.printf("💾 Free Heap: %u bytes\n", ESP.getFreeHeap());
-    Serial.printf("📶 WiFi: %s", WiFi.status()==WL_CONNECTED ? "Connected" : "Disconnected");
-    if (WiFi.status()==WL_CONNECTED) {
-      Serial.printf(" (%s, %d dBm)", WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    }
-    Serial.println();
-    Serial.printf("📡 MQTT: %s", mqtt_enable ? (mqtt.connected() ? "Connected" : "Enabled but disconnected") : "Disabled");
-    Serial.println();
-    Serial.printf("🔌 Outputs: OUT1=%s, OUT2=%s\n", stateOut1?"ON":"OFF", stateOut2?"ON":"OFF");
-    Serial.println("========================\n");
+  
+  if (MDNS.begin(deviceName.c_str())) {
+    Serial.printf("✅ mDNS: http://%s.local\n", deviceName.c_str());
   }
 }
 
-// ---------- Main Setup & Loop ----------
-void setup(){
-  Serial.begin(115200); 
+// ---------- Main Setup ----------
+void setup() {
+  Serial.begin(115200);
   delay(1000);
   
-  Serial.println("\n🚀 ESP32 Scooter Controller Starting...");
-  Serial.println("========================================");
+  Serial.println("\n🚀 Enhanced ESP32 Controller Starting...");
+  Serial.println("=========================================");
   
   chipIdStr = getChipId();
   Serial.printf("🆔 Chip ID: %s\n", chipIdStr.c_str());
-
-  // Configure GPIO
+  
+  // GPIO Setup
   pinMode(OUT1, OUTPUT);
   pinMode(OUT2, OUTPUT);
   pinMode(IN_BTN, INPUT_PULLUP);
   applyOutputs();
   Serial.println("✅ GPIO configured");
-
+  
   // Load settings
-  loadWiFi();
+  loadDeviceSettings();
+  loadNetworks();
   loadMQTT();
-  Serial.println("✅ Settings loaded from flash");
-
+  Serial.println("✅ Settings loaded");
+  
   // Setup networking
   setupAP();
-  connectSTAIfSaved();
+  autoConnectToSavedNetworks();
   
   // Setup services
-  setupWeb();
+  setupWebServer();
   setupOTA();
   
   Serial.println("🎉 Setup completed!");
-  Serial.println("========================================");
-  Serial.printf("🌐 Web Interface: http://%s or http://scooter.local\n", WiFi.localIP().toString().c_str());
-  Serial.printf("📡 AP: Scooter-Setup (192.168.4.1)\n");
-  if (mqtt_enable && mqtt_host.length() > 0) {
-    Serial.printf("📨 MQTT: %s:%d\n", mqtt_host.c_str(), mqtt_port);
-  }
-  Serial.println("========================================\n");
+  Serial.println("=========================================");
+  Serial.printf("🌐 Web Interface: http://%s.local\n", deviceName.c_str());
+  Serial.printf("📱 AP Setup: %s-Setup (192.168.4.1)\n", deviceName.c_str());
+  Serial.println("=========================================\n");
 }
 
-void loop(){
-  // Handle web requests
+// ---------- Main Loop ----------
+void loop() {
   server.handleClient();
-  
-  // Handle OTA updates
   ArduinoOTA.handle();
-
+  
   // Handle MQTT
-  if (mqtt_enable && WiFi.status() == WL_CONNECTED){
+  if (mqtt_enable && WiFi.status() == WL_CONNECTED) {
     if (!mqtt.connected()) {
-      mqttConnectIfNeeded();
+      connectMQTT();
     } else {
       mqtt.loop();
     }
   }
-
-  // Handle physical button (pulse OUT2 for 200ms when pressed)
-  static bool pulsing = false; 
-  static unsigned long pulseStartTime = 0;
   
-  if (digitalRead(IN_BTN) == LOW && !pulsing) { 
-    pulsing = true; 
-    pulseStartTime = millis(); 
-    digitalWrite(OUT2, HIGH);
-    Serial.println("🔘 Button pressed - pulsing OUT2");
+  // Handle physical button
+  static bool buttonPressed = false;
+  static unsigned long buttonPressTime = 0;
+  
+  if (digitalRead(IN_BTN) == LOW && !buttonPressed) {
+    buttonPressed = true;
+    buttonPressTime = millis();
+    stateOut2 = true;
+    applyOutputs();
+    publishState("button");
+    Serial.println("🔘 Button pressed");
   }
   
-  if (pulsing && millis() - pulseStartTime > 200) { 
-    digitalWrite(OUT2, LOW); 
-    pulsing = false; 
+  if (buttonPressed && millis() - buttonPressTime > 200) {
+    stateOut2 = false;
+    applyOutputs();
+    buttonPressed = false;
   }
-
-  // Periodic status monitoring
-  printSystemStatus();
   
-  // Small delay to prevent watchdog issues
+  // Reconnect WiFi if disconnected
+  static unsigned long lastWiFiCheck = 0;
+  if (millis() - lastWiFiCheck > 30000) {
+    lastWiFiCheck = millis();
+    if (WiFi.status() != WL_CONNECTED && savedNetworkCount > 0) {
+      Serial.println("🔄 WiFi disconnected, attempting reconnection...");
+      autoConnectToSavedNetworks();
+    }
+  }
+  
+  // Status report
+  static unsigned long lastStatusReport = 0;
+  if (millis() - lastStatusReport > 60000) {
+    lastStatusReport = millis();
+    Serial.printf("📊 Status: WiFi=%s, MQTT=%s, Heap=%dKB\n", 
+                  WiFi.status() == WL_CONNECTED ? "OK" : "Disconnected",
+                  mqtt.connected() ? "Connected" : "Disconnected",
+                  ESP.getFreeHeap() / 1024);
+  }
+  
   delay(10);
 }
